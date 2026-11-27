@@ -153,6 +153,8 @@ class Download_Attachments_Shortcodes {
 		
 		// deprecated attachment_id parameter support
 		$id = (int) ( ! empty( $atts['attachment_id'] ) ? $atts['attachment_id'] : $atts['id'] );
+		if ( ! da_is_attachment_downloadable( $id ) )
+			return '';
 		
 		// sanitize args
 		$args = [

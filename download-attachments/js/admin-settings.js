@@ -77,7 +77,9 @@ const initConditionals = () => {
       }
       return null;
     }
-    const checkboxes = document.querySelectorAll(`input[type="checkbox"][id^="${controllerId}-"]`);
+    const checkboxes = document.querySelectorAll(
+      `input[type="checkbox"][id^="${controllerId}-"]`
+    );
     if (checkboxes.length > 0) {
       const values = [];
       checkboxes.forEach((checkbox) => {
@@ -100,7 +102,9 @@ const initConditionals = () => {
     radios.forEach((radio) => {
       radio.addEventListener("change", handler);
     });
-    const checkboxes = document.querySelectorAll(`input[type="checkbox"][id^="${controllerId}-"]`);
+    const checkboxes = document.querySelectorAll(
+      `input[type="checkbox"][id^="${controllerId}-"]`
+    );
     checkboxes.forEach((checkbox) => {
       checkbox.addEventListener("change", handler);
     });

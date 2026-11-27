@@ -2,10 +2,10 @@
 Contributors: dfactory
 Donate link: http://www.dfactory.co/
 Tags: attachment, attachments, file, files, download, downloads, upload, doc, document, documents, monitor, manager
-Requires at least: 6.0
-Requires PHP: 7.0.0
-Tested up to: 7.0
-Stable tag: 1.4.1
+Requires at least: 6.3
+Requires PHP: 7.3
+Tested up to: 7.2
+Stable tag: 1.4.2
 License: MIT License
 License URI: http://opensource.org/licenses/MIT
 
@@ -53,9 +53,43 @@ Feel free to contribute to the source code on the [dFactory GitHub Repository](h
 
 == Frequently Asked Questions ==
 
-= Q. I have a question =
+= How do I add files to a post or page? =
 
-A. Chances are, someone else has asked it. Check out the support forum at: http://www.dfactory.co/support/
+Edit the post and use the Attachments box on the edit screen. Click "Add new attachment", select or upload files in the Media Library window, drag rows to change their order, then click Save in the box or update the post. The box is shown for the post types selected in Settings > Attachments > General > Supported Post Types (posts and pages by default) and to users whose role is allowed in the User Roles setting.
+
+= Where are the download links displayed? =
+
+By default the download list is added after the content on single views of supported post types. Use Settings > Attachments > Display > Display Position to show it before the content instead, or choose "Show manually" and place it yourself with a shortcode, the widget or the `da_display_download_attachments()` function.
+
+= How do I use the shortcodes? =
+
+`[download-attachments]` displays the attachments of the current post. Use `post_id` to show another post's attachments, `include` or `exclude` with comma-separated attachment IDs to filter the list, and `title` to change the heading.
+
+`[download-attachment id="123"]` displays a single download link, with optional `title` and `class` attributes. It outputs nothing unless the attachment is available for download, so the file must be added to a published post in the Attachments box and not excluded there. In the classic editor, the "Insert download link" toolbar button can insert this shortcode for you.
+
+= Can I display files as a table or in a widget? =
+
+Yes. Settings > Attachments > Display > Display Style offers List, Table and Dynamic Table (a searchable, sortable and paginated table built on DataTables). The `[download-attachments]` shortcode also accepts `style="list"`, `style="table"` or `style="dynatable"`. The Attachments widget lists files attached to the current post or to all posts and can be ordered by downloads count, for example to show your most downloaded files.
+
+= What is the difference between Force download and Redirect to file? =
+
+With Force download, the plugin sends the file through PHP so the browser downloads it. With Redirect to file, the visitor is sent to the file's Media Library URL, and the Redirect Target setting controls whether it opens in the same tab or a new one. Both methods increase the download count. Redirect to file shows visitors the direct file URL.
+
+= How do download URLs, Pretty URLs and Encrypt URLs work? =
+
+By default, download links point to the plugin's download handler with an attachment identifier in the query string. With Pretty URLs enabled, links use the format `/download-attachment/ID`, and you can change the slug under Settings > Attachments > General. Pretty URLs require working WordPress rewrite rules; check the site's permalink settings if they do not resolve. Encrypt URLs is enabled by default and replaces the plain attachment ID in the link with an encrypted value. It obscures the ID but does not make the file private.
+
+= How are downloads counted? =
+
+DA increments the count when its download handler accepts a request, using either download method. Opening the Media Library file URL directly is not counted, and repeated requests by the same visitor are counted each time. Users who can edit an attachment can change its count on the attachment edit screen or in the Media Library modal. When enabled, Restrict Edit limits count changes to administrators by default. Reset Count on the General tab resets the count for every attachment. The Downloads Count option on the Admin tab shows the count as a sortable Media Library column.
+
+= How do I hide a file without removing it? =
+
+Tick Exclude for that file in the post's Attachments box and save. Excluded files are not listed for that post, and the `include` shortcode attribute cannot bring them back. Their Download Attachments links stop working unless the same file is also added, without Exclude, to another published post. The `exclude` shortcode attribute only hides files from that one list and does not block downloads. Removing a file from the Attachments box does not delete it from the Media Library.
+
+= Does this plugin make Media Library files private? =
+
+No. The plugin checks access to its download links, but WordPress upload URLs may still be directly accessible. Use protected file storage when the file itself must be confidential. A DA download link requires a publicly available Media Library attachment and an eligible, non-excluded relationship to a published post. An attachment originally uploaded to a draft, private, or password-protected post is unavailable through DA until that post is publicly accessible.
 
 == Screenshots ==
 
@@ -64,6 +98,16 @@ A. Chances are, someone else has asked it. Check out the support forum at: http:
 3. screenshot-3.png
 
 == Changelog ==
+
+= 1.4.2 =
+* Security: Check post visibility before showing attachment metadata through shortcodes and filter aggregate widget lists to downloadable files.
+* Security: Reject private Media Library files and files from inaccessible other posts when adding attachments, and deny downloads when the file or its original parent is not publicly accessible.
+* Security: Require target-post edit permission for AJAX saves and a nonce for regular metabox saves; prevent denied saves from changing attachment relationships.
+* Security: Keep excluded files hidden even when a shortcode includes them, and do not expose unavailable file titles through the single-file shortcode.
+* Security: Keep force-download and redirect responses non-cacheable.
+* Fix: Allow files uploaded to the same draft post to be attached while blocking their download until publication; preserve hidden attachment relationships and order during saves.
+* Fix: Search past ineligible files for widget lists with a bounded scan and show attachment save errors in the post editor.
+* Tweak: Update JavaScript build and lint dependencies.
 
 = 1.4.1 =
 * Security: Block direct downloads for attachments whose parent post is password protected unless the post password has been validated.
@@ -234,5 +278,5 @@ Initial release
 
 == Upgrade Notice ==
 
-= 1.4.1 =
-* Security fix for direct download authorization on password-protected content.
+= 1.4.2 =
+* Security update for attachment visibility, downloads, and editor permissions. Existing download links may stop working if their files were uploaded to posts that visitors cannot access. Direct Media Library URLs may still be reachable.

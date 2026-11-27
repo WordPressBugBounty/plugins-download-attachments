@@ -4,6 +4,94 @@ if ( ! defined( 'ABSPATH' ) )
 	exit;
 
 /**
+ * Check whether attachments for a post may be shown to the current visitor.
+ *
+ * @param int $post_id
+ * @return bool
+ */
+function da_can_view_post_attachments( $post_id ) {
+	$post = get_post( $post_id );
+
+	return $post && ( is_post_publicly_viewable( $post ) || current_user_can( 'read_post', $post->ID ) )
+		&& ! post_password_required( $post );
+}
+
+/**
+ * Check the Media Library attachment's own publication state.
+ *
+ * An inherited attachment follows its original parent, independently of any
+ * posts to which Download Attachments later links it.
+ *
+ * @param int|WP_Post $attachment
+ * @return bool
+ */
+function da_is_attachment_publicly_available( $attachment ) {
+	$attachment = get_post( $attachment );
+	if ( ! $attachment || $attachment->post_type !== 'attachment' )
+		return false;
+
+	if ( $attachment->post_status === 'inherit' ) {
+		if ( ! $attachment->post_parent )
+			return true;
+
+		$parent = get_post( $attachment->post_parent );
+		return $parent && is_post_publicly_viewable( $parent ) && ! post_password_required( $parent );
+	}
+
+	return $attachment->post_status === 'publish';
+}
+
+/**
+ * Get the requested number of downloadable attachment posts in query order.
+ *
+ * @param array $args Arguments for get_posts().
+ * @return WP_Post[]
+ */
+function da_get_downloadable_attachment_posts( $args ) {
+	$limit = isset( $args['posts_per_page'] ) ? (int) $args['posts_per_page'] : -1;
+	if ( $limit <= 0 || ! empty( $args['include'] ) ) {
+		return array_values( array_filter( get_posts( $args ), function ( $attachment ) {
+			return da_is_attachment_downloadable( $attachment->ID );
+		} ) );
+	}
+
+	$batch_size = min( 100, max( 20, $limit ) );
+	// Bound public widgets when most recorded attachments are no longer eligible.
+	$max_candidates = max( 200, min( 10000, $limit * 10 ) );
+	$offset = isset( $args['offset'] ) ? max( 0, (int) $args['offset'] ) : 0;
+	$visible = [];
+	$seen = [];
+	$scanned = 0;
+	if ( isset( $args['orderby'] ) && is_string( $args['orderby'] ) && strtoupper( $args['orderby'] ) !== 'ID' ) {
+		$order = isset( $args['order'] ) && strtolower( $args['order'] ) === 'asc' ? 'ASC' : 'DESC';
+		$args['orderby'] = [ $args['orderby'] => $order, 'ID' => 'ASC' ];
+	} elseif ( isset( $args['orderby'] ) && is_array( $args['orderby'] ) && ! isset( $args['orderby']['ID'] ) ) {
+		$args['orderby']['ID'] = 'ASC';
+	}
+
+	do {
+		$requested = min( $batch_size, $max_candidates - $scanned );
+		$args['posts_per_page'] = $requested;
+		$args['offset'] = $offset;
+		$batch = get_posts( $args );
+		foreach ( $batch as $attachment ) {
+			if ( isset( $seen[$attachment->ID] ) )
+				continue;
+			$seen[$attachment->ID] = true;
+			if ( da_is_attachment_downloadable( $attachment->ID ) ) {
+				$visible[] = $attachment;
+				if ( count( $visible ) === $limit )
+					return $visible;
+			}
+		}
+		$scanned += count( $batch );
+		$offset += count( $batch );
+	} while ( count( $batch ) === $requested && $scanned < $max_candidates );
+
+	return $visible;
+}
+
+/**
  * Get download attachments data.
  *
  * @param int|null $post_id
@@ -12,6 +100,8 @@ if ( ! defined( 'ABSPATH' ) )
  */
 function da_get_download_attachments( $post_id = 0, $args = [] ) {
 	$post_id = $post_id !== null ? ( (int) ( empty( $post_id ) ? get_the_ID() : $post_id ) ) : $post_id;
+	if ( $post_id !== null && ! da_can_view_post_attachments( $post_id ) )
+		return [];
 
 	$attachments = $attachments_meta = [];
 
@@ -107,6 +197,9 @@ function da_get_download_attachments( $post_id = 0, $args = [] ) {
 
 		if ( is_array( $attachment_meta ) && ! empty( $attachment_meta ) ) {
 			foreach ( $attachment_meta as $attachment_id => $attachment_data ) {
+				if ( ! empty( $attachment_data['file_exclude'] ) )
+					continue;
+
 				// any attachments to include?
 				if ( ! empty( $args['include'] ) ) {
 					// included attachment?
@@ -132,9 +225,6 @@ function da_get_download_attachments( $post_id = 0, $args = [] ) {
 						$menu_order++;
 					}
 				} else {
-					if ( isset( $attachment_data['file_exclude'] ) && $attachment_data['file_exclude'] === true )
-						$exclude[] = $attachment_data['file_id'];
-					else {
 						$include[] = $attachment_data['file_id'];
 
 						// assign attachment meta
@@ -142,7 +232,6 @@ function da_get_download_attachments( $post_id = 0, $args = [] ) {
 						$attachments_meta[$attachment_data['file_id']]['exclude'] = false;
 
 						$menu_order++;
-					}
 				}
 			}
 		}
@@ -164,7 +253,7 @@ function da_get_download_attachments( $post_id = 0, $args = [] ) {
 
 	// all posts
 	if ( $post_id == null )
-		$attachments_data = get_posts( apply_filters( 'da_get_download_attachments_args', $args ) );
+		$attachments_data = da_get_downloadable_attachment_posts( apply_filters( 'da_get_download_attachments_args', $args ) );
 	// single post
 	elseif ( $post_id !== null && ! empty( $args['include'] ) )
 		$attachments_data = get_posts( apply_filters( 'da_get_download_attachments_args', $args ) );
@@ -175,6 +264,11 @@ function da_get_download_attachments( $post_id = 0, $args = [] ) {
 	// assign attachment data
 	if ( ! empty( $attachments_data ) ) {
 		foreach ( $attachments_data as $attachment ) {
+			if ( $post_id !== null && is_post_publicly_viewable( $post_id ) && ! da_is_attachment_downloadable( $attachment->ID ) )
+				continue;
+			if ( $post_id !== null && ! is_post_publicly_viewable( $post_id ) && ! current_user_can( 'read_post', $attachment->ID ) )
+				continue;
+
 			// merge with attachment meta
 			if ( isset( $attachments_meta[$attachment->ID] ) && ! empty( $attachments_meta[$attachment->ID] ) )
 				$attachments[$attachment->ID] = $attachments_meta[$attachment->ID];
@@ -244,9 +338,10 @@ function da_get_download_attachments( $post_id = 0, $args = [] ) {
 function da_display_download_attachments( $post_id = 0, $args = [] ) {
 	// get post id
 	$post_id = $post_id !== null ? ( (int) ( empty( $post_id ) ? get_the_ID() : $post_id ) ) : $post_id;
+	if ( ! isset( $args['echo'] ) )
+		$args['echo'] = 1;
 
-	// password protected post?
-	if ( ! post_password_required( $post_id ) ) {
+	if ( $post_id === null || da_can_view_post_attachments( $post_id ) ) {
 		// get options and defaults
 		$options = Download_Attachments()->options;
 		$_defaults = Download_Attachments()->defaults;
@@ -763,6 +858,9 @@ function da_is_attachment_downloadable( $attachment_id = 0 ) {
 	if ( $attachment_id <= 0 || get_post_type( $attachment_id ) !== 'attachment' )
 		return apply_filters( 'da_attachment_download_allowed', false, $attachment_id, null, [] );
 
+	if ( ! da_is_attachment_publicly_available( $attachment_id ) )
+		return apply_filters( 'da_attachment_download_allowed', false, $attachment_id, null, [] );
+
 	$attached_posts = get_post_meta( $attachment_id, '_da_posts', true );
 	if ( ! is_array( $attached_posts ) || empty( $attached_posts ) )
 		return apply_filters( 'da_attachment_download_allowed', false, $attachment_id, null, [] );
@@ -789,7 +887,7 @@ function da_is_attachment_downloadable( $attachment_id = 0 ) {
 			continue;
 
 		$attachment_meta = $post_attachments[$attachment_id];
-		if ( isset( $attachment_meta['file_exclude'] ) && $attachment_meta['file_exclude'] === true )
+		if ( ! empty( $attachment_meta['file_exclude'] ) )
 			continue;
 
 		$allowed = true;
@@ -860,8 +958,6 @@ function da_download_attachment( $attachment_id = 0 ) {
 		header( 'Content-Transfer-Encoding: binary' );
 		header( 'Accept-Ranges: bytes' );
 		header( 'Expires: 0' );
-		header( 'Cache-Control: must-revalidate, post-check=0, pre-check=0' );
-		header( 'Pragma: public' );
 		header( 'Content-Length: ' . filesize( $filepath ) );
 
 		// increase downloads count
@@ -885,6 +981,8 @@ function da_download_attachment( $attachment_id = 0 ) {
 	}
 	// redirect to file
 	else {
+		nocache_headers();
+
 		// increase downloads count
 		update_post_meta( $attachment_id, '_da_downloads', $downloads_count + 1, $downloads_count );
 
@@ -935,7 +1033,9 @@ if ( ! function_exists( 'da_get_most_downloaded_attachments' ) ) {
 			]
 		];
 
-		return (array) apply_filters( 'da_get_most_downloaded_attachments', get_posts( $args ), $args );
+		$attachments = da_get_downloadable_attachment_posts( $args );
+
+		return (array) apply_filters( 'da_get_most_downloaded_attachments', $attachments, $args );
 	}
 }
 

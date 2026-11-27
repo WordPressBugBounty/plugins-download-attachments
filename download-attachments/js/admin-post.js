@@ -12,6 +12,42 @@
   $(function() {
     var daEditFrame = null;
     var daAddFrame = null;
+    $(document).on("heartbeat-send.da-attachments", function(event, data) {
+      var postId = parseInt($("#da-files").attr("rel"), 10);
+      if (postId > 0) data.da_refresh_nonces = postId;
+    }).on("heartbeat-tick.da-attachments", function(event, data) {
+      if (data.da_refresh_nonces) {
+        daArgsPost.addNonce = data.da_refresh_nonces.add;
+        daArgsPost.saveNonce = data.da_refresh_nonces.save;
+        $('input[name="da_metabox_nonce"]').val(data.da_refresh_nonces.save);
+      }
+    });
+    var metaBoxStore = wp.data && window._wpMetaBoxUrl && wp.data.select("core/edit-post");
+    if (metaBoxStore && typeof metaBoxStore.isSavingMetaBoxes === "function") {
+      var wasSavingMetaBoxes = false;
+      wp.data.subscribe(function() {
+        var savingMetaBoxes = metaBoxStore.isSavingMetaBoxes();
+        if (wasSavingMetaBoxes && !savingMetaBoxes) {
+          var postId = parseInt($("#da-files").attr("rel"), 10);
+          if (postId > 0)
+            $.post(ajaxurl, {
+              action: "da-get-save-error",
+              post_id: postId
+            }).done(function(response) {
+              if (response.success && response.data) {
+                if (response.data.message) {
+                  wp.data.dispatch("core/notices").createErrorNotice(response.data.message, {
+                    id: "da-save-error"
+                  });
+                } else {
+                  wp.data.dispatch("core/notices").removeNotice("da-save-error");
+                }
+              }
+            });
+        }
+        wasSavingMetaBoxes = savingMetaBoxes;
+      });
+    }
     daAddFrame = wp.media({
       frame: "select",
       title: daArgsPost.addTitle,

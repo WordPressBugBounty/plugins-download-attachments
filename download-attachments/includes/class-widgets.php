@@ -113,6 +113,7 @@ class Download_Attachments_List_Widget extends WP_Widget {
 	 * @return void
 	 */
 	public function widget( $args, $instance ) {
+		$html = '';
 		// empty title?
 		if ( empty( $instance['title'] ) )
 			$instance['title'] = $this->da_defaults['title'];

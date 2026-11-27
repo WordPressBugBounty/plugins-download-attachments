@@ -9,6 +9,7 @@ if ( ! defined( 'ABSPATH' ) )
  * @class Download_Attachments_Metabox
  */
 class Download_Attachments_Metabox {
+	private $save_error_post_id = 0;
 
 	/**
 	 * Constructor class.
@@ -21,7 +22,24 @@ class Download_Attachments_Metabox {
 		add_action( 'delete_attachment', [ $this, 'remove_attachment' ] );
 		add_action( 'wp_ajax_da-save-files', [ $this, 'ajax_save_files' ] );
 		add_action( 'wp_ajax_da-new-file', [ $this, 'ajax_update_attachments' ] );
+		add_action( 'wp_ajax_da-get-save-error', [ $this, 'ajax_get_save_error' ] );
 		add_action( 'save_post', [ $this, 'save_attachments_data' ], 10, 2 );
+		add_action( 'admin_enqueue_scripts', [ $this, 'add_editor_script_dependencies' ], 11 );
+		add_action( 'admin_notices', [ $this, 'display_save_error' ] );
+		add_filter( 'heartbeat_received', [ $this, 'refresh_editor_nonces' ], 10, 2 );
+		add_filter( 'redirect_post_location', [ $this, 'redirect_save_error' ], 10, 2 );
+		add_filter( 'removable_query_args', [ $this, 'removable_query_args' ] );
+	}
+
+	public function add_editor_script_dependencies( $page ) {
+		if ( ! in_array( $page, [ 'post.php', 'post-new.php' ], true ) )
+			return;
+
+		$scripts = wp_scripts();
+		if ( isset( $scripts->registered['da-admin-post'] ) ) {
+			$script = $scripts->registered['da-admin-post'];
+			$script->deps = array_values( array_unique( array_merge( $script->deps, [ 'heartbeat', 'wp-data', 'wp-notices' ] ) ) );
+		}
 	}
 
 	/**
@@ -63,7 +81,7 @@ class Download_Attachments_Metabox {
 		$post_types = Download_Attachments()->options['post_types'];
 
 		// valid post type?
-		if ( ! ( array_key_exists( $post->post_type, $post_types ) && $post_types[$post->post_type] ) || ! current_user_can( 'manage_download_attachments' ) )
+		if ( ! ( array_key_exists( $post->post_type, $post_types ) && $post_types[$post->post_type] ) || ! current_user_can( 'manage_download_attachments' ) || ! current_user_can( 'edit_post', $post_id ) )
 			return;
 
 		// inline edit?
@@ -81,22 +99,93 @@ class Download_Attachments_Metabox {
 		// no data at all?
 		if ( ! array_key_exists( 'da_attachment_data_exists', $_POST ) )
 			return;
+		if ( isset( $_POST['post_ID'] ) && (int) $_POST['post_ID'] !== (int) $post_id )
+			return;
+
+		if ( ! isset( $_POST['da_metabox_nonce'] ) || ! is_string( $_POST['da_metabox_nonce'] ) || ! wp_verify_nonce( $_POST['da_metabox_nonce'], 'da-save-files-nonce-' . $post_id ) ) {
+			$this->record_save_error( $post_id );
+			return;
+		}
 
 		// valid data?
 		if ( array_key_exists( 'da_attachment_data', $_POST ) && is_array( $_POST['da_attachment_data'] ) ) {
 			$attachments = [];
 
 			foreach ( $_POST['da_attachment_data'] as $attachment ) {
+				if ( ! is_array( $attachment ) || ! isset( $attachment['id'] ) ) {
+					$this->record_save_error( $post_id );
+					return;
+				}
+
 				$attachments[] = [ (int) $attachment['id'], (int) array_key_exists( 'exclude', $attachment ) ];
 			}
 
-			unset( $_POST['da_attachment_data'] );
-
-			$_POST['attachment_data'] = $attachments;
+			$submission = $_POST;
+			$submission['attachment_data'] = $attachments;
 		} else
-			$_POST['attachment_data'] = [ 'empty' ];
+			$submission = array_merge( $_POST, [ 'attachment_data' => [ 'empty' ] ] );
 
-		$this->save_files( $post_id, $_POST );
+		if ( ! $this->save_files( $post_id, $submission ) )
+			$this->record_save_error( $post_id );
+		else {
+			$this->save_error_post_id = 0;
+			delete_transient( $this->save_error_key( $post_id ) );
+		}
+	}
+
+	private function save_error_key( $post_id ) {
+		return 'da_save_error_' . get_current_user_id() . '_' . (int) $post_id;
+	}
+
+	private function save_error_message() {
+		return __( 'Attachment changes were not saved. Refresh the editor, review the list, and try again.', 'download-attachments' );
+	}
+
+	private function record_save_error( $post_id ) {
+		if ( isset( $_GET['meta-box-loader'] ) )
+			set_transient( $this->save_error_key( $post_id ), true, 5 * MINUTE_IN_SECONDS );
+		else
+			$this->save_error_post_id = (int) $post_id;
+	}
+
+	public function redirect_save_error( $location, $post_id ) {
+		return $this->save_error_post_id === (int) $post_id ? add_query_arg( 'da_attachments_error', '1', $location ) : $location;
+	}
+
+	public function removable_query_args( $args ) {
+		$args[] = 'da_attachments_error';
+		return $args;
+	}
+
+	public function refresh_editor_nonces( $response, $data ) {
+		$post_id = isset( $data['da_refresh_nonces'] ) ? (int) $data['da_refresh_nonces'] : 0;
+		if ( $post_id > 0 && current_user_can( 'manage_download_attachments' ) && current_user_can( 'edit_post', $post_id ) ) {
+			$response['da_refresh_nonces'] = [
+				'add' => wp_create_nonce( 'da-add-file-nonce-' . $post_id ),
+				'save' => wp_create_nonce( 'da-save-files-nonce-' . $post_id )
+			];
+		}
+		return $response;
+	}
+
+	public function display_save_error() {
+		if ( ! isset( $_GET['da_attachments_error'], $_GET['post'] ) || $_GET['da_attachments_error'] !== '1' )
+			return;
+
+		$post_id = (int) $_GET['post'];
+		if ( $post_id > 0 && current_user_can( 'edit_post', $post_id ) )
+			echo '<div class="notice notice-error"><p>' . esc_html( $this->save_error_message() ) . '</p></div>';
+	}
+
+	public function ajax_get_save_error() {
+		$post_id = isset( $_POST['post_id'] ) ? (int) $_POST['post_id'] : 0;
+		if ( $post_id <= 0 || ! current_user_can( 'manage_download_attachments' ) || ! current_user_can( 'edit_post', $post_id ) )
+			wp_send_json_error( [], 403 );
+
+		$key = $this->save_error_key( $post_id );
+		$failed = get_transient( $key );
+		delete_transient( $key );
+		wp_send_json_success( [ 'message' => $failed ? $this->save_error_message() : '' ] );
 	}
 
 	/**
@@ -105,10 +194,11 @@ class Download_Attachments_Metabox {
 	 * @return void
 	 */
 	public function ajax_save_files() {
-		if ( isset( $_POST['danonce'], $_POST['post_id'], $_POST['attachment_data'], $_POST['action'] ) && ( $post_id = (int) $_POST['post_id'] ) > 0 && $_POST['action'] === 'da-save-files' && is_array( $_POST['attachment_data'] ) && current_user_can( 'manage_download_attachments' ) && wp_verify_nonce( $_POST['danonce'], 'da-save-files-nonce-' . $post_id ) !== false ) {
-			$this->save_files( $post_id, $_POST );
-
-			echo json_encode( [ 'status' => 'OK', 'info' => '' ] );
+		if ( isset( $_POST['danonce'], $_POST['post_id'], $_POST['attachment_data'], $_POST['action'] ) && is_string( $_POST['danonce'] ) && ( $post_id = (int) $_POST['post_id'] ) > 0 && $_POST['action'] === 'da-save-files' && is_array( $_POST['attachment_data'] ) && current_user_can( 'manage_download_attachments' ) && current_user_can( 'edit_post', $post_id ) && wp_verify_nonce( $_POST['danonce'], 'da-save-files-nonce-' . $post_id ) !== false ) {
+			if ( $this->save_files( $post_id, $_POST ) )
+				echo json_encode( [ 'status' => 'OK', 'info' => '' ] );
+			else
+				echo json_encode( [ 'status' => 'ERROR', 'info' => $this->save_error_message() ] );
 		} else
 			echo json_encode( [ 'status' => 'ERROR', 'info' => __( 'Unexpected error occured. Please refresh the page and try again.', 'download-attachments' ) ] );
 
@@ -120,7 +210,7 @@ class Download_Attachments_Metabox {
 	 *
 	 * @param int $post_id
 	 * @param array $post
-	 * @return void
+	 * @return bool
 	 */
 	public function save_files( $post_id, $post ) {
 		$new_files = [];
@@ -132,6 +222,15 @@ class Download_Attachments_Metabox {
 		if ( isset( $post['attachment_data'][0] ) && $post['attachment_data'][0] === 'empty' )
 			$post['attachment_data'] = [];
 
+		foreach ( (array) $post['attachment_data'] as $attachment ) {
+			if ( ! is_array( $attachment ) || ! isset( $attachment[0], $attachment[1] ) )
+				return false;
+
+			$att_id = (int) $attachment[0];
+			if ( get_post_type( $att_id ) !== 'attachment' || ( isset( $files[$att_id] ) && ! current_user_can( 'read_post', $att_id ) ) || ( ! isset( $files[$att_id] ) && ! $this->can_use_attachment( $att_id, $post_id ) ) )
+				return false;
+		}
+
 		// any data?
 		if ( ! empty( $post['attachment_data'] ) ) {
 			// get current user id
@@ -140,10 +239,6 @@ class Download_Attachments_Metabox {
 			// create array of new files
 			foreach ( $post['attachment_data'] as $attachment ) {
 				$att_id = (int) $attachment[0];
-
-				// is it attachment?
-				if ( get_post_type( $att_id ) !== 'attachment' )
-					continue;
 
 				// old file is new file
 				if ( isset( $files[$att_id] ) ) {
@@ -178,6 +273,11 @@ class Download_Attachments_Metabox {
 			$keys = array_keys( $new_files );
 
 			foreach ( $files as $att_id => $file ) {
+				if ( get_post_type( $att_id ) === 'attachment' && ! current_user_can( 'read_post', $att_id ) ) {
+					$new_files[$att_id] = $file;
+					continue;
+				}
+
 				// file no longer exists on the list
 				if ( ! in_array( $att_id, $keys, true ) ) {
 					if ( ( $files_meta = get_post_meta( $att_id, '_da_posts', true ) ) !== '' && is_array( $files_meta ) && ! empty( $files_meta ) ) {
@@ -193,9 +293,30 @@ class Download_Attachments_Metabox {
 					}
 				}
 			}
+
+			// Keep hidden rows in their original slots while applying the visible order.
+			$visible_files = array_values( array_filter( $new_files, function ( $file ) {
+				return current_user_can( 'read_post', $file['file_id'] );
+			} ) );
+			$ordered_files = [];
+			$visible_index = 0;
+			foreach ( $files as $att_id => $file ) {
+				if ( get_post_type( $att_id ) === 'attachment' && ! current_user_can( 'read_post', $att_id ) )
+					$ordered_files[$att_id] = $file;
+				elseif ( isset( $visible_files[$visible_index] ) ) {
+					$next_file = $visible_files[$visible_index++];
+					$ordered_files[$next_file['file_id']] = $next_file;
+				}
+			}
+			while ( isset( $visible_files[$visible_index] ) ) {
+				$next_file = $visible_files[$visible_index++];
+				$ordered_files[$next_file['file_id']] = $next_file;
+			}
+			$new_files = $ordered_files;
 		}
 
 		update_post_meta( $post_id, '_da_attachments', $new_files );
+		return true;
 	}
 
 	/**
@@ -204,21 +325,28 @@ class Download_Attachments_Metabox {
 	 * @return void
 	 */
 	public function ajax_update_attachments() {
-		if ( isset( $_POST['danonce'], $_POST['post_id'], $_POST['attachments_ids'], $_POST['action'] ) && ( $post_id = (int) $_POST['post_id'] ) > 0 && $_POST['action'] === 'da-new-file' && is_array( $_POST['attachments_ids'] ) && ! empty( $_POST['attachments_ids'] ) && current_user_can( 'manage_download_attachments' ) && wp_verify_nonce( $_POST['danonce'], 'da-add-file-nonce-' . $post_id ) !== false ) {
+		if ( isset( $_POST['danonce'], $_POST['post_id'], $_POST['attachments_ids'], $_POST['action'] ) && is_string( $_POST['danonce'] ) && ( $post_id = (int) $_POST['post_id'] ) > 0 && $_POST['action'] === 'da-new-file' && is_array( $_POST['attachments_ids'] ) && ! empty( $_POST['attachments_ids'] ) && current_user_can( 'manage_download_attachments' ) && current_user_can( 'edit_post', $post_id ) && wp_verify_nonce( $_POST['danonce'], 'da-add-file-nonce-' . $post_id ) !== false ) {
 			$rows = [];
 
 			if ( isset( $_POST['attachments_ids'][0] ) && $_POST['attachments_ids'][0] === 'empty' )
 				$_POST['attachments_ids'] = [];
 
 			if ( ! empty( $_POST['attachments_ids'] ) ) {
-				$attachments = array_unique( array_map( 'intval', $_POST['attachments_ids'] ) );
+				$requested = array_unique( array_map( 'intval', $_POST['attachments_ids'] ) );
+				$attachments = array_filter( $requested, function ( $attachment_id ) use ( $post_id ) {
+					return $this->can_use_attachment( $attachment_id, $post_id );
+				} );
+				if ( count( $attachments ) !== count( $requested ) ) {
+					echo json_encode( [ 'status' => 'ERROR', 'files' => [], 'info' => esc_html__( 'One or more selected files are not available for this post.', 'download-attachments' ) ] );
+					exit;
+				}
 
 				if ( ! empty( $attachments ) ) {
 					$files = $this->prepare_files_data( $post_id, $attachments );
 
 					foreach ( $attachments as $attachment_id ) {
 						// is it attachment?
-						if ( get_post_type( $attachment_id ) !== 'attachment' )
+						if ( ! isset( $files[$attachment_id] ) )
 							continue;
 
 						$rows[] = $this->get_table_row( $post_id, true, $files[$attachment_id] );
@@ -231,6 +359,21 @@ class Download_Attachments_Metabox {
 			echo json_encode( [ 'status' => 'ERROR', 'files' => [], 'info' => esc_html__( 'Unexpected error occured. Please refresh the page and try again.', 'download-attachments' ) ] );
 
 		exit;
+	}
+
+	/**
+	 * Check whether the current user may select a Media Library attachment.
+	 *
+	 * @param int $attachment_id
+	 * @param int $post_id
+	 * @return bool
+	 */
+	public function can_use_attachment( $attachment_id, $post_id = 0 ) {
+		$attachment = get_post( (int) $attachment_id );
+
+		return $attachment && $attachment->post_type === 'attachment'
+			&& current_user_can( 'read_post', $attachment->ID )
+			&& ( da_is_attachment_publicly_available( $attachment ) || ( $post_id > 0 && $attachment->post_status === 'inherit' && (int) $attachment->post_parent === (int) $post_id ) );
 	}
 
 	/**
@@ -271,6 +414,7 @@ class Download_Attachments_Metabox {
 	public function display_metabox( $post ) {
 		echo '
 		<div id="download-attachments">
+			' . wp_nonce_field( 'da-save-files-nonce-' . $post->ID, 'da_metabox_nonce', true, false ) . '
 			<input type="hidden" name="da_attachment_data_exists" value="true">
 			<p class="da-save-files">
 				<input type="button" class="button button-primary" value="' . esc_attr__( 'Save', 'download-attachments' ) . '"/>
@@ -349,13 +493,16 @@ class Download_Attachments_Metabox {
 			$empty_file_ids = empty( $file_ids );
 
 			foreach ( $files_meta as $file ) {
+				if ( ! current_user_can( 'read_post', $file['file_id'] ) )
+					continue;
+
 				if ( ! $empty_file_ids && ! in_array( $file['file_id'], $file_ids, true ) )
 					continue;
 
 				$files[$file['file_id']] = [
 					'file_id'			=> $file['file_id'],
 					'file_date'			=> $file['file_date'],
-					'file_exclude'		=> '<input class="exclude-attachment" id="att-exclude-' . (int) $file['file_id'] . '" type="checkbox" name="da_attachment_data[' . (int) $file['file_id'] . '][exclude]" value="true" ' . checked( ( isset( $file['file_exclude'] ) && $file['file_exclude'] === true ), true, false ) . '/><input type="hidden" name="da_attachment_data[' . (int) $file['file_id'] . '][id]" value="' . (int) $file['file_id'] . '" />',
+					'file_exclude'		=> '<input class="exclude-attachment" id="att-exclude-' . (int) $file['file_id'] . '" type="checkbox" name="da_attachment_data[' . (int) $file['file_id'] . '][exclude]" value="true" ' . checked( ! empty( $file['file_exclude'] ), true, false ) . '/><input type="hidden" name="da_attachment_data[' . (int) $file['file_id'] . '][id]" value="' . (int) $file['file_id'] . '" />',
 					'file_user_id'		=> $file['file_user_id'],
 					'file_downloads'	=> (int) get_post_meta( $file['file_id'], '_da_downloads', true )
 				];
